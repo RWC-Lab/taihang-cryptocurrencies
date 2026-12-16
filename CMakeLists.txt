@@ -27,9 +27,16 @@ target_include_directories(taihang_pgc PUBLIC
 target_link_libraries(taihang_pgc PUBLIC taihang::primitives)
 target_compile_features(taihang_pgc PUBLIC cxx_std_20)
 
+add_library(taihang_anonymous_pgc STATIC source/anonymous_pgc/anonymous_pgc.cpp)
+add_library(taihang::anonymous_pgc ALIAS taihang_anonymous_pgc)
+target_include_directories(taihang_anonymous_pgc PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_link_libraries(taihang_anonymous_pgc PUBLIC taihang::primitives)
+target_compile_features(taihang_anonymous_pgc PUBLIC cxx_std_20)
+
 add_library(taihang_cryptocurrencies INTERFACE)
 add_library(taihang::cryptocurrencies ALIAS taihang_cryptocurrencies)
-target_link_libraries(taihang_cryptocurrencies INTERFACE taihang::pgc)
+target_link_libraries(taihang_cryptocurrencies INTERFACE taihang::pgc taihang::anonymous_pgc)
 
 function(taihang_cryptocurrencies_apply_arch_flags target)
     if(NOT MSVC)
@@ -42,6 +49,7 @@ function(taihang_cryptocurrencies_apply_arch_flags target)
     endif()
 endfunction()
 taihang_cryptocurrencies_apply_arch_flags(taihang_pgc)
+taihang_cryptocurrencies_apply_arch_flags(taihang_anonymous_pgc)
 
 if(TAIHANG_CRYPTOCURRENCIES_BUILD_TESTS)
     enable_testing()
@@ -51,10 +59,19 @@ if(TAIHANG_CRYPTOCURRENCIES_BUILD_TESTS)
     target_link_libraries(test_pgc PRIVATE taihang::pgc GTest::gtest_main)
     taihang_cryptocurrencies_apply_arch_flags(test_pgc)
     gtest_discover_tests(test_pgc NO_PRETTY_VALUES PROPERTIES TIMEOUT 120)
+
+    add_executable(test_anonymous_pgc tests/anonymous_pgc/test_anonymous_pgc.cpp)
+    target_link_libraries(test_anonymous_pgc PRIVATE taihang::anonymous_pgc GTest::gtest_main)
+    taihang_cryptocurrencies_apply_arch_flags(test_anonymous_pgc)
+    gtest_discover_tests(test_anonymous_pgc NO_PRETTY_VALUES PROPERTIES TIMEOUT 120)
 endif()
 
 if(TAIHANG_CRYPTOCURRENCIES_BUILD_BENCHMARKS)
     add_executable(bench_pgc benchmarks/pgc/bench_pgc.cpp)
     target_link_libraries(bench_pgc PRIVATE taihang::pgc)
     taihang_cryptocurrencies_apply_arch_flags(bench_pgc)
+
+    add_executable(bench_anonymous_pgc benchmarks/anonymous_pgc/bench_anonymous_pgc.cpp)
+    target_link_libraries(bench_anonymous_pgc PRIVATE taihang::anonymous_pgc)
+    taihang_cryptocurrencies_apply_arch_flags(bench_anonymous_pgc)
 endif()

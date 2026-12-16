@@ -1,0 +1,736 @@
+#include <gtest/gtest.h>
+
+#include <openssl/obj_mac.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <locale>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+#include <taihang/common/config.hpp>
+#include <taihang/cryptocurrency/anonymous_pgc.hpp>
+
+namespace {
+
+using namespace taihang;
+namespace apgc = cryptocurrency::anonymous_pgc;
+namespace solvency = apgc::solvency;
+namespace encryption = pke::twisted_elgamal;
+
+constexpr int kCurve = NID_X9_62_prime256v1;
+
+BigInt coins(std::uint64_t value) {
+    return BigInt(value);
+}
+
+struct Wallets {
+    apgc::PublicParameters pp;
+    dlog::BSGSSolver solver;
+    std::vector<apgc::Account> accounts;
+    std::vector<apgc::LedgerEntry> ledger;
+
+    Wallets(std::size_t n, std::size_t t, std::size_t bits, std::uint64_t initial = 100)
+        : pp(apgc::setup(kCurve, n, t, bits)),
+          solver(apgc::make_balance_solver(pp)) {
+        for (std::size_t j = 0; j < n; ++j) {
+            add(initial);
+        }
+    }
+
+    void add(std::uint64_t initial) {
+        const auto name = std::to_string(accounts.size());
+        accounts.push_back(apgc::create_account(pp, name, coins(initial)));
+        ledger.push_back(apgc::ledger_entry(accounts.back()));
+    }
+
+    void check_balances(const std::vector<std::uint64_t>& expected) {
+        ASSERT_EQ(expected.size(), ledger.size());
+        for (std::size_t j = 0; j < expected.size(); ++j) {
+            apgc::refresh_account(pp, accounts[j], ledger[j], solver);
+            EXPECT_EQ(accounts[j].amount, coins(expected[j]));
+            EXPECT_EQ(apgc::reveal_balance(pp, accounts[j], solver), coins(expected[j]));
+        }
+    }
+};
+
+class AnonymousPGCTest : public ::testing::Test, protected Wallets {
+protected:
+    AnonymousPGCTest() : Wallets(4, 2, 8) {}
+
+    apgc::Transaction create(std::string_view context = {}) const {
+        return apgc::create_transaction(pp, accounts[0], {coins(4), coins(5)},
+                                        ledger, 0, {2, 3}, solver, context);
+    }
+};
+
+TEST_F(AnonymousPGCTest, AppliesOnPublicLedgerAndRefreshesOnlyAtOwner) {
+    const auto tx = create("invoice");
+    ASSERT_TRUE(apgc::verify_transaction(pp, tx, ledger, "invoice"));
+    EXPECT_FALSE(apgc::verify_transaction(pp, tx, ledger, "different"));
+    const auto previous = ledger;
+    ASSERT_TRUE(apgc::apply_transaction(pp, tx, ledger, "invoice"));
+    EXPECT_FALSE(apgc::verify_transaction(pp, tx, ledger, "invoice"));
+    for (std::size_t j = 0; j < ledger.size(); ++j) {
+        EXPECT_EQ(ledger[j].balance, previous[j].balance + tx.transfers[j]);
+        EXPECT_EQ(accounts[j].balance, previous[j].balance);
+    }
+    check_balances({91, 100, 104, 105});
+    EXPECT_TRUE(apgc::verify_transaction(pp, create(), ledger));
+}
+
+TEST_F(AnonymousPGCTest, VerifiesAcrossNumericLocalesAndBindsEmbeddedNullBytes) {
+    struct GroupDigits : std::numpunct<char> {
+        std::string do_grouping() const override { return "\1"; }
+        char do_thousands_sep() const override { return '_'; }
+    };
+    const std::string memo("invoice\0with-binary-suffix", 26);
+    const auto tx = create(memo);
+    const auto previous = std::locale::global(std::locale(std::locale::classic(), new GroupDigits));
+    struct Restore {
+        std::locale locale;
+        ~Restore() { std::locale::global(locale); }
+    } restore{previous};
+    EXPECT_TRUE(apgc::verify_transaction(pp, tx, ledger, memo));
+    EXPECT_FALSE(apgc::verify_transaction(pp, tx, ledger, "invoice"));
+}
+
+TEST_F(AnonymousPGCTest, UsesAuthoritativeCiphertextDespiteStaleWallet) {
+    accounts[0].amount = coins(0);
+    const auto first = create();
+    ASSERT_TRUE(apgc::apply_transaction(pp, first, ledger));
+    accounts[0].amount = coins(255);
+    EXPECT_THROW(apgc::create_transaction(pp, accounts[0], {coins(90), coins(2)},
+                 ledger, 0, {1, 3}, solver), std::invalid_argument);
+    const auto second = create();
+    EXPECT_TRUE(apgc::apply_transaction(pp, second, ledger));
+    check_balances({82, 100, 108, 110});
+}
+
+TEST_F(AnonymousPGCTest, AllowsSpendingTheEntireBalance) {
+    const auto tx = apgc::create_transaction(pp, accounts[0], {coins(99), coins(1)},
+                                             ledger, 0, {2, 3}, solver);
+    ASSERT_TRUE(apgc::apply_transaction(pp, tx, ledger));
+    check_balances({0, 100, 199, 101});
+    EXPECT_THROW(create(), std::invalid_argument);
+}
+
+TEST_F(AnonymousPGCTest, ValidatesWalletAndSolver) {
+    auto wrong = accounts[0];
+    wrong.secret_key = accounts[1].secret_key;
+    EXPECT_THROW(apgc::reveal_balance(pp, wrong, solver), std::invalid_argument);
+    EXPECT_THROW(apgc::refresh_account(pp, accounts[0], ledger[2], solver), std::invalid_argument);
+    EXPECT_EQ(apgc::ledger_entry(accounts[0]), ledger[0]);
+    dlog::BSGSSolver empty(*pp.encryption.group_ctx, pp.encryption.h, {8, 0, 1});
+    EXPECT_THROW(apgc::reveal_balance(pp, accounts[0], empty), std::invalid_argument);
+    auto other = solver;
+    other.g = pp.encryption.g;
+    EXPECT_THROW(apgc::reveal_balance(pp, accounts[0], other), std::invalid_argument);
+}
+
+TEST_F(AnonymousPGCTest, ChecksInitialBalanceAndUsesFreshEncryption) {
+    EXPECT_THROW(apgc::create_account(pp, "negative", -coins(1)), std::invalid_argument);
+    EXPECT_THROW(apgc::create_account(pp, "upper", coins(256)), std::invalid_argument);
+    const auto first = apgc::create_account(pp, "wallet", coins(255));
+    const auto second = apgc::create_account(pp, "wallet", coins(255));
+    EXPECT_NE(first.balance.c2, second.balance.c2);
+    EXPECT_EQ(apgc::reveal_balance(pp, first, solver), coins(255));
+    const auto empty = apgc::create_account(pp, "wallet", coins(0));
+    EXPECT_EQ(apgc::reveal_balance(pp, empty, solver), coins(0));
+}
+
+TEST_F(AnonymousPGCTest, WalletRoundTripAndTruncation) {
+    std::stringstream stream;
+    stream << accounts[0];
+    auto decoded = apgc::initialize_account(pp);
+    ASSERT_TRUE(stream >> decoded);
+    EXPECT_EQ(decoded.identity, accounts[0].identity);
+    EXPECT_EQ(decoded.secret_key.x, accounts[0].secret_key.x);
+    EXPECT_EQ(apgc::ledger_entry(decoded), ledger[0]);
+    EXPECT_EQ(decoded.amount, accounts[0].amount);
+    std::istringstream truncated(stream.str().substr(0, stream.str().size() - 1));
+    EXPECT_FALSE(truncated >> decoded);
+    EXPECT_EQ(apgc::ledger_entry(decoded), ledger[0]);
+}
+
+TEST_F(AnonymousPGCTest, RestoresAWalletWithIndependentParameters) {
+    std::ostringstream local;
+    local << accounts[0];
+    const auto reader = apgc::setup(kCurve, 2, 1, 8);
+    auto restored = apgc::initialize_account(reader);
+    ASSERT_TRUE(apgc::decode_account(reader, local.view(), restored));
+    EXPECT_EQ(restored.identity, accounts[0].identity);
+    EXPECT_EQ(restored.amount, coins(100));
+    EXPECT_EQ(restored.public_key.y.group_ctx, reader.encryption.group_ctx.get());
+    EXPECT_EQ(restored.secret_key.x.ring_ctx, reader.encryption.ring_ctx.get());
+
+    std::stringstream data;
+    data << apgc::ledger_entry(restored);
+    auto copy = apgc::initialize_ledger_entry(pp);
+    ASSERT_TRUE(data >> copy);
+    EXPECT_EQ(copy, ledger[0]);
+    std::istringstream partial(data.str().substr(0, data.str().size() - 1));
+    auto previous = ledger[1];
+    EXPECT_FALSE(partial >> previous);
+    EXPECT_EQ(previous, ledger[1]);
+}
+
+TEST_F(AnonymousPGCTest, RejectsIncompatibleWalletBeforePublishingTheSnapshot) {
+    const auto wide = apgc::setup(kCurve, 4, 1, 16);
+    const auto other_curve = apgc::setup(NID_secp256k1, 4, 1, 8);
+    auto target = accounts[0];
+    for (const auto& wallet : {apgc::create_account(wide, "small", coins(42)),
+                               apgc::create_account(wide, "large", coins(300)),
+                               apgc::create_account(other_curve, "other", coins(42))}) {
+        std::stringstream local;
+        ASSERT_TRUE(local << wallet);
+        EXPECT_FALSE(local >> target);
+        EXPECT_FALSE(apgc::decode_account(pp, local.view(), target));
+        EXPECT_EQ(target.identity, accounts[0].identity);
+        EXPECT_EQ(target.secret_key.x, accounts[0].secret_key.x);
+        EXPECT_EQ(apgc::ledger_entry(target), ledger[0]);
+        EXPECT_EQ(target.amount, coins(100));
+    }
+}
+
+TEST_F(AnonymousPGCTest, ChecksWalletVersionAmountAndEndOfInput) {
+    auto target = accounts[1];
+    std::ostringstream local;
+    ASSERT_TRUE(local << accounts[0]);
+    std::string bytes = local.str();
+    ASSERT_EQ(bytes.substr(0, 5), "APGW\x02");
+    EXPECT_FALSE(apgc::decode_account(pp, bytes + "extra", target));
+    EXPECT_FALSE(apgc::decode_account(pp, bytes.substr(0, bytes.size() - 1), target));
+    bytes[4] = '\x01';
+    EXPECT_FALSE(apgc::decode_account(pp, bytes, target));
+
+    // The substituted amount is in range but disagrees with the balance
+    // ciphertext.
+    auto stale = accounts[0];
+    stale.amount = coins(99);
+    std::ostringstream inconsistent;
+    ASSERT_TRUE(inconsistent << stale);
+    EXPECT_FALSE(apgc::decode_account(pp, inconsistent.view(), target));
+    EXPECT_EQ(apgc::ledger_entry(target), ledger[1]);
+    EXPECT_EQ(target.identity, accounts[1].identity);
+    stale.amount = coins(256);
+    std::ostringstream outside;
+    EXPECT_FALSE(outside << stale);
+
+    auto too_large = local.str();
+    too_large[too_large.size() - 2] = '\x01';
+    std::istringstream input(too_large);
+    EXPECT_FALSE(input >> target);
+    EXPECT_EQ(apgc::ledger_entry(target), ledger[1]);
+}
+
+TEST_F(AnonymousPGCTest, ChecksIdentityLimitAtCreationAndExport) {
+    const std::string name(1U << 20, 'a');
+    auto wallet = apgc::create_account(pp, name, coins(0));
+    std::ostringstream local;
+    ASSERT_TRUE(local << wallet);
+    auto restored = apgc::initialize_account(pp);
+    ASSERT_TRUE(apgc::decode_account(pp, local.view(), restored));
+    EXPECT_EQ(restored.identity, name);
+    wallet.identity.push_back('b');
+    EXPECT_THROW(apgc::create_account(pp, wallet.identity, coins(0)), std::invalid_argument);
+    EXPECT_FALSE(local << wallet);
+}
+
+TEST_F(AnonymousPGCTest, ReusesLedgerAndSolverAcrossSetSizesAndReceiverCounts) {
+    const auto single = apgc::setup(pp, 2, 1);
+    EXPECT_EQ(single.encryption.group_ctx, pp.encryption.group_ctx);
+    EXPECT_EQ(single.encryption.ring_ctx, pp.encryption.ring_ctx);
+    const auto first = apgc::create_transaction(single, accounts[0],
+        {ledger[1].public_key}, {coins(2)}, ledger, solver);
+    ASSERT_TRUE(apgc::apply_transaction(single, first, ledger));
+    // The sender's cached balance predates the incoming payment.
+    EXPECT_EQ(apgc::reveal_balance(pp, accounts[1], solver), coins(100));
+    const auto second = apgc::create_transaction(pp, accounts[1], {coins(5), coins(3)},
+                                                 ledger, 1, {2, 3}, solver);
+    ASSERT_TRUE(apgc::apply_transaction(pp, second, ledger));
+    check_balances({98, 94, 105, 103});
+    const auto last = apgc::create_transaction(single, accounts[1],
+        {ledger[0].public_key}, {coins(94)}, ledger, solver);
+    ASSERT_TRUE(apgc::apply_transaction(single, last, ledger));
+    check_balances({192, 0, 105, 103});
+}
+
+TEST_F(AnonymousPGCTest, RefreshPreservesSnapshotWhenCreditExceedsTheWalletRange) {
+    const auto single = apgc::setup(pp, 2, 1);
+    const auto receiver = apgc::create_account(pp, "receiver", coins(250));
+    for (const auto credit : {5U, 6U}) {
+        auto wallet = receiver;
+        std::vector<apgc::LedgerEntry> entries{ledger[0], apgc::ledger_entry(wallet)};
+        const auto tx = apgc::create_transaction(single, accounts[0], {coins(credit)},
+                                                  entries, 0, {1}, solver);
+        ASSERT_TRUE(apgc::apply_transaction(single, tx, entries));
+        if (credit == 5) {
+            apgc::refresh_account(single, wallet, entries[1], solver);
+            EXPECT_EQ(wallet.amount, coins(255));
+        } else {
+            EXPECT_THROW(apgc::refresh_account(single, wallet, entries[1], solver),
+                         std::invalid_argument);
+            EXPECT_EQ(wallet.amount, coins(250));
+            EXPECT_EQ(wallet.balance, receiver.balance);
+        }
+    }
+}
+
+TEST_F(AnonymousPGCTest, RejectsInvalidAmountsIndicesAndKeys) {
+    auto attempt = [&](const std::vector<BigInt>& values,
+                       const std::vector<std::size_t>& receivers) {
+        return apgc::create_transaction(pp, accounts[0], values, ledger, 0, receivers, solver);
+    };
+    for (const auto& amount : {coins(0), -coins(1), coins(100), coins(256)}) {
+        EXPECT_THROW(attempt({amount, coins(1)}, {1, 2}), std::invalid_argument);
+    }
+    EXPECT_THROW(attempt({coins(1)}, {1}), std::invalid_argument);
+    EXPECT_THROW(attempt({coins(1), coins(1)}, {1, 1}), std::invalid_argument);
+    EXPECT_THROW(attempt({coins(1), coins(1)}, {0, 3}), std::invalid_argument);
+    EXPECT_THROW(attempt({coins(1), coins(1)}, {1, 4}), std::invalid_argument);
+    std::swap(ledger[0], ledger[1]);
+    EXPECT_THROW(create(), std::invalid_argument);
+    std::swap(ledger[0], ledger[1]);
+    ledger[2].public_key = ledger[3].public_key;
+    EXPECT_THROW(create(), std::invalid_argument);
+    ledger[2].public_key = pp.encryption.group_ctx->get_infinity();
+    EXPECT_THROW(create(), std::invalid_argument);
+}
+
+TEST_F(AnonymousPGCTest, ResolvesKeysIndependentlyOfLedgerOrder) {
+    const auto tx = create();
+    std::reverse(ledger.begin(), ledger.end());
+    ASSERT_TRUE(apgc::apply_transaction(pp, tx, ledger));
+    std::reverse(ledger.begin(), ledger.end());
+    check_balances({91, 100, 104, 105});
+}
+
+TEST_F(AnonymousPGCTest, BindsAllExternalBalancesKeysAndTransfers) {
+    const auto tx = create();
+    for (std::size_t i = 0; i < ledger.size(); ++i) {
+        for (auto field : {&encryption::Ciphertext::c1, &encryption::Ciphertext::c2}) {
+            auto changed = tx;
+            auto& component = changed.transfers[i].*field;
+            component = component + pp.encryption.g;
+            EXPECT_FALSE(apgc::verify_transaction(pp, changed, ledger));
+            auto external = ledger;
+            auto& balance = external[i].balance.*field;
+            balance = balance + pp.encryption.h;
+            EXPECT_FALSE(apgc::verify_transaction(pp, tx, external));
+        }
+    }
+    auto other = tx;
+    std::swap(other.public_keys[0], other.public_keys[1]);
+    std::swap(other.transfers[0], other.transfers[1]);
+    EXPECT_FALSE(apgc::verify_transaction(pp, other, ledger));
+    other.public_keys[0] = other.public_keys[1];
+    EXPECT_FALSE(apgc::verify_transaction(pp, other, ledger));
+    ledger[1] = ledger[0];
+    EXPECT_FALSE(apgc::verify_transaction(pp, tx, ledger));
+}
+
+TEST_F(AnonymousPGCTest, RejectsSplicingAndLeavesLedgerIntact) {
+    const auto valid = create();
+    const auto second = create();
+    EXPECT_NE(valid.transfers, second.transfers);
+    const auto before = ledger;
+    for (int part = 0; part < 5; ++part) {
+        auto changed = valid;
+        switch (part) {
+            case 0:
+                changed.proof.balance.well_formedness = second.proof.balance.well_formedness;
+                break;
+            case 1: changed.proof.balance.zero_sum = second.proof.balance.zero_sum; break;
+            case 2: changed.proof.zero = second.proof.zero; break;
+            case 3: changed.proof.positive = second.proof.positive; break;
+            case 4: changed.proof.solvent = second.proof.solvent; break;
+        }
+        EXPECT_FALSE(apgc::apply_transaction(pp, changed, ledger));
+        EXPECT_EQ(ledger, before);
+    }
+}
+
+TEST_F(AnonymousPGCTest, RejectsMalformedTransactionsBeforeApplying) {
+    const auto valid = create();
+    auto changed = valid;
+    changed.receiver_count = 1;
+    EXPECT_FALSE(apgc::verify_transaction(pp, changed, ledger));
+    changed = valid;
+    changed.proof.positive.reset();
+    EXPECT_FALSE(apgc::verify_transaction(pp, changed, ledger));
+    changed = valid;
+    changed.transfers.pop_back();
+    EXPECT_FALSE(apgc::verify_transaction(pp, changed, ledger));
+    changed = valid;
+    changed.public_keys.pop_back();
+    EXPECT_FALSE(apgc::verify_transaction(pp, changed, ledger));
+    changed = valid;
+    changed.proof.solvent.debit.c_c.pop_back();
+    EXPECT_FALSE(apgc::verify_transaction(pp, changed, ledger));
+}
+
+TEST_F(AnonymousPGCTest, SelectsDecoysAndPreservesRecipientAmountOrder) {
+    for (int i = 0; i < 5; ++i) {
+        add(100);
+    }
+    const std::vector<ECPoint> receivers{ledger[7].public_key, ledger[3].public_key};
+    const auto tx = apgc::create_transaction(pp, accounts[5], receivers, {coins(6), coins(11)},
+                                             ledger, solver, "memo");
+    EXPECT_EQ(tx.public_keys.size(), 4U);
+    const auto previous = ledger;
+    ASSERT_TRUE(apgc::apply_transaction(pp, tx, ledger, "memo"));
+    for (std::size_t j = 0; j < ledger.size(); ++j) {
+        if (std::find(tx.public_keys.begin(), tx.public_keys.end(), ledger[j].public_key)
+                == tx.public_keys.end()) {
+            EXPECT_EQ(ledger[j], previous[j]);
+        }
+    }
+    check_balances({100, 100, 100, 111, 100, 83, 100, 106, 100});
+}
+
+TEST_F(AnonymousPGCTest, RejectsDuplicateUnknownOrSelfRecipients) {
+    const auto missing = apgc::create_account(pp, "other", coins(0));
+    for (const auto& invalid : {ledger[0].public_key, ledger[1].public_key, missing.public_key.y}) {
+        const std::vector<ECPoint> receivers{ledger[1].public_key, invalid};
+        EXPECT_THROW(apgc::create_transaction(pp, accounts[0], receivers, {coins(1), coins(2)},
+                     ledger, solver), std::invalid_argument);
+    }
+    ledger.pop_back();
+    const std::vector<ECPoint> receivers{ledger[1].public_key, ledger[2].public_key};
+    EXPECT_THROW(apgc::create_transaction(pp, accounts[0], receivers, {coins(1), coins(2)},
+                 ledger, solver), std::invalid_argument);
+}
+
+TEST_F(AnonymousPGCTest, RoundTripCarriesEachTransferOnceAndNoLedgerBalance) {
+    apgc::GenerationMetrics metrics;
+    const auto tx = apgc::create_transaction(pp, accounts[0], {coins(4), coins(5)},
+                                             ledger, 0, {2, 3}, solver, "encoded", &metrics);
+    std::ostringstream out;
+    out << tx;
+    const auto bytes = out.str();
+    EXPECT_EQ(bytes.size(), metrics.transaction_bytes);
+    std::ostringstream proof;
+    proof << tx.proof;
+    EXPECT_EQ(proof.view().size(), metrics.proof_bytes);
+
+    // The five-byte header and the two eight-byte counts occur once per
+    // transaction. Each account contributes three points, the public key
+    // and the two components of the transfer ciphertext.
+    const auto point_size = pp.encryption.group_ctx->get_point_byte_len();
+    EXPECT_EQ(bytes.size(), 21 + 3 * pp.participant_count * point_size + metrics.proof_bytes);
+    for (std::size_t j = 0; j < ledger.size(); ++j) {
+        std::ostringstream transfer;
+        transfer << tx.transfers[j];
+        ASSERT_NE(bytes.find(transfer.str()), std::string::npos);
+        EXPECT_EQ(bytes.find(transfer.str()), bytes.rfind(transfer.str()));
+        std::ostringstream balance;
+        balance << ledger[j].balance;
+        EXPECT_EQ(bytes.find(balance.str()), std::string::npos);
+    }
+    auto decoded = apgc::initialize_transaction(pp);
+    ASSERT_TRUE(apgc::decode_transaction(pp, bytes, decoded));
+    EXPECT_EQ(decoded, tx);
+    EXPECT_TRUE(apgc::verify_transaction(pp, decoded, ledger, "encoded"));
+}
+
+TEST_F(AnonymousPGCTest, IndependentVerifierUsesOnlyPublicLedgerAndTransactionBytes) {
+    // The verifier constructs independent group and scalar-ring contexts.
+    std::ostringstream wire;
+    wire << create("session");
+    const auto verifier = apgc::setup(kCurve, 4, 2, 8);
+    std::vector<apgc::LedgerEntry> entries;
+    for (const auto& entry : ledger) {
+        std::stringstream public_state;
+        public_state << entry;
+        auto copy = apgc::initialize_ledger_entry(verifier);
+        ASSERT_TRUE(public_state >> copy);
+        entries.push_back(std::move(copy));
+    }
+    auto received = apgc::initialize_transaction(verifier);
+    ASSERT_TRUE(apgc::decode_transaction(verifier, wire.view(), received));
+    EXPECT_FALSE(apgc::verify_transaction(verifier, received, ledger, "session"));
+    ASSERT_TRUE(apgc::apply_transaction(verifier, received, entries, "session"));
+    EXPECT_FALSE(apgc::verify_transaction(verifier, received, entries, "session"));
+
+    // Only the receiver needs the secret key to recover the updated balance.
+    std::stringstream balance;
+    balance << entries[2].balance;
+    ASSERT_TRUE(balance >> ledger[2].balance);
+    apgc::refresh_account(pp, accounts[2], ledger[2], solver);
+    EXPECT_EQ(accounts[2].amount, coins(104));
+}
+
+TEST_F(AnonymousPGCTest, RejectsBadHeaderCountsTruncationAndTrailingBytes) {
+    const auto tx = create();
+    std::ostringstream out;
+    out << tx;
+    const auto bytes = out.str();
+    auto decoded = create();
+    const auto before = decoded;
+    for (const auto offset : {0U, 4U, 5U, 12U, 13U, 20U, 21U}) {
+        auto changed = bytes;
+        changed[offset] = static_cast<char>(0xff);
+        EXPECT_FALSE(apgc::decode_transaction(pp, changed, decoded));
+        EXPECT_EQ(decoded, before);
+    }
+    for (std::size_t length = 0; length < bytes.size(); length += 119) {
+        EXPECT_FALSE(apgc::decode_transaction(pp, bytes.substr(0, length), decoded));
+    }
+    EXPECT_FALSE(apgc::decode_transaction(pp, bytes.substr(0, bytes.size() - 1), decoded));
+    EXPECT_FALSE(apgc::decode_transaction(pp, bytes + "x", decoded));
+    auto infinity = bytes;
+    infinity[21] = 0;
+    infinity[22] = 1;
+    EXPECT_FALSE(apgc::decode_transaction(pp, infinity, decoded));
+    EXPECT_EQ(decoded, before);
+}
+
+TEST_F(AnonymousPGCTest, RejectsWrongNestedCountAndNoncanonicalScalar) {
+    const auto tx = create();
+    std::ostringstream out;
+    out << tx;
+    const auto point = pp.encryption.group_ctx->get_point_byte_len();
+    const auto scalar = pp.encryption.ring_ctx->element_byte_len;
+
+    // The first homomorphism proof follows the public keys, transfer ciphertexts, and commitment P. 
+    // Skip A_P and A_Q to replace its first scalar by the group order.
+    const std::size_t evaluation = 21 + 3 * pp.participant_count * point + 3 * point;
+    auto bytes = out.str();
+    const auto modulus = pp.encryption.ring_ctx->modulus.to_bytes();
+    bytes.replace(evaluation, scalar, reinterpret_cast<const char*>(modulus.data()),
+                  modulus.size());
+    auto decoded = apgc::initialize_transaction(pp);
+    EXPECT_FALSE(apgc::decode_transaction(pp, bytes, decoded));
+    bytes = out.str();
+    bytes.replace(evaluation + scalar, 8, 8, static_cast<char>(0xff));
+    EXPECT_FALSE(apgc::decode_transaction(pp, bytes, decoded));
+}
+
+TEST(AnonymousPGCStandaloneTest, RecoversUncompressedP521BalancesInMemory) {
+    // An uncompressed P-521 point needs 266 hexadecimal digits. 
+    // A filename of that length exceeds the usual 255-byte limit.
+    struct RestoreCompression {
+        bool previous = config::use_point_compression;
+        ~RestoreCompression() { config::use_point_compression = previous; }
+    } restore;
+    config::use_point_compression = false;
+    const auto pp = apgc::setup(NID_secp521r1, 2, 1, 8);
+    const auto solver = apgc::make_balance_solver(pp);
+    for (const auto amount : {0U, 15U, 16U, 255U}) {
+        const auto owner = apgc::create_account(pp, "owner", coins(amount));
+        EXPECT_EQ(apgc::reveal_balance(pp, owner, solver), coins(amount));
+    }
+}
+
+TEST(AnonymousPGCStandaloneTest, RequiresPowerOfTwoSetAndArbitraryValidReceiverCount) {
+    for (const auto n : {0U, 1U, 3U, 6U}) {
+        EXPECT_THROW(apgc::setup(kCurve, n, 1), std::invalid_argument);
+    }
+    EXPECT_THROW(apgc::setup(kCurve, 8, 0), std::invalid_argument);
+    EXPECT_THROW(apgc::setup(kCurve, 8, 8), std::invalid_argument);
+    EXPECT_THROW(apgc::setup(kCurve, 8, 9), std::invalid_argument);
+    EXPECT_THROW(apgc::setup(kCurve, 8, 2, 64), std::invalid_argument);
+}
+
+TEST(AnonymousPGCStandaloneTest, RequiresEnoughCoinsToPayEveryReceiver) {
+    const auto pp = apgc::setup(kCurve, 512, 255, 8);
+    EXPECT_EQ(pp.receiver_count, 255U);
+    for (const auto t : {256U, 257U}) {
+        EXPECT_THROW(apgc::setup(kCurve, 512, t, 8), std::invalid_argument);
+        EXPECT_THROW(apgc::setup(pp, 512, t), std::invalid_argument);
+    }
+    EXPECT_THROW(apgc::setup(kCurve, 131072, 65536, 16), std::invalid_argument);
+}
+
+TEST(AnonymousPGCStandaloneTest, SingleReceiverOmitsPositiveEvenWithoutDecoys) {
+    // With two accounts there are no decoys. 
+    // The indication bit vector has weight zero and the proof for L_positive is omitted.
+    Wallets w(2, 1, 8);
+    const auto tx = apgc::create_transaction(w.pp, w.accounts[0], {coins(100)}, w.ledger,
+                                             0, {1}, w.solver);
+    EXPECT_FALSE(tx.proof.positive);
+    EXPECT_FALSE(w.pp.positive);
+    std::stringstream stream;
+    stream << tx;
+    auto decoded = apgc::initialize_transaction(w.pp);
+    ASSERT_TRUE(stream >> decoded);
+    EXPECT_EQ(decoded, tx);
+    EXPECT_FALSE(decoded.proof.positive);
+    ASSERT_TRUE(apgc::apply_transaction(w.pp, decoded, w.ledger));
+    w.check_balances({0, 200});
+}
+
+TEST(AnonymousPGCStandaloneTest, SupportsArbitraryReceiverCountsAndNoDecoys) {
+    for (const auto t : {1U, 3U, 5U, 7U}) {
+        SCOPED_TRACE(t);
+        Wallets w(8, t, 8);
+        std::vector<BigInt> amounts;
+        std::vector<ECPoint> receivers;
+        std::vector<std::uint64_t> expected(8, 100);
+        for (std::size_t i = 0; i < t; ++i) {
+            receivers.push_back(w.ledger[i].public_key);
+            amounts.push_back(coins(i + 1));
+            expected[i] += i + 1;
+            expected[7] -= i + 1;
+        }
+        auto tx = apgc::create_transaction(w.pp, w.accounts[7], receivers, amounts, w.ledger,
+                                           w.solver, "arbitrary");
+        ASSERT_EQ(tx.proof.positive.has_value(), t > 1);
+        std::ostringstream out;
+        out << tx;
+        auto decoded = apgc::initialize_transaction(w.pp);
+        ASSERT_TRUE(apgc::decode_transaction(w.pp, out.str(), decoded));
+        ASSERT_TRUE(apgc::apply_transaction(w.pp, decoded, w.ledger, "arbitrary"));
+        w.check_balances(expected);
+    }
+}
+
+TEST(AnonymousPGCStandaloneTest, PreservesSixteenAndThirtyTwoBitAmounts) {
+    for (const std::size_t bits : {16U, 32U}) {
+        const std::uint64_t unit = bits == 16 ? 5000 : 100000000;
+        Wallets w(8, 4, bits, 10 * unit);
+        std::vector<BigInt> amounts(4, coins(unit));
+        const auto tx = apgc::create_transaction(w.pp, w.accounts[3], amounts, w.ledger,
+                                                 3, {0, 2, 4, 7}, w.solver);
+        ASSERT_TRUE(apgc::apply_transaction(w.pp, tx, w.ledger));
+        apgc::refresh_account(w.pp, w.accounts[3], w.ledger[3], w.solver);
+        EXPECT_EQ(w.accounts[3].amount, coins(6 * unit));
+    }
+}
+
+class SolvencyProofTest : public ::testing::Test {
+protected:
+    SolvencyProofTest() : enc(encryption::setup(NID_X9_62_prime256v1, 8)),
+        pp(solvency::setup(enc, 4)) {
+        for (std::size_t j = 0; j < 4; ++j) {
+            const std::pair<encryption::PublicKey, encryption::SecretKey> key =
+                encryption::keygen(enc);
+            keys.push_back(key.first.y);
+            secrets.push_back(key.second.x);
+            randomness.push_back(enc.ring_ctx->gen_random());
+            const ZnElement amount = j == 0 ? -ZnElement(enc.ring_ctx, BigInt(uint64_t{9})) :
+                ZnElement(enc.ring_ctx, BigInt(uint64_t{j == 1 ? 0 : j + 2}));
+            values.push_back(amount);
+            transfers.push_back(encryption::encrypt(enc, key.first, amount, randomness.back()));
+            balances.push_back(encryption::encrypt(enc, key.first, ZnElement(enc.ring_ctx,
+                BigInt(uint64_t{100}))));
+        }
+        statement = {keys, balances, transfers};
+        witness = {secrets[0], 0, ZnElement(enc.ring_ctx, BigInt(uint64_t{91})), values[0],
+            randomness[0]};
+    }
+    encryption::PublicParameters enc;
+    solvency::PublicParameters pp;
+    std::vector<ECPoint> keys;
+    std::vector<ZnElement> secrets, randomness, values;
+    std::vector<encryption::Ciphertext> transfers, balances;
+    solvency::Statement statement;
+    solvency::Witness witness;
+};
+
+TEST_F(SolvencyProofTest, AcceptsValidRelationAndAssociatedContext) {
+    const solvency::Proof proof = solvency::prove(pp, statement, witness, "payment");
+    EXPECT_TRUE(solvency::verify(pp, statement, proof, "payment"));
+    EXPECT_FALSE(solvency::verify(pp, statement, proof, "other-payment"));
+}
+
+TEST_F(SolvencyProofTest, RejectsChangedPublicInput) {
+    const solvency::Proof proof = solvency::prove(pp, statement, witness);
+    statement.transfers[0].c2 = statement.transfers[0].c2 + enc.h;
+    EXPECT_FALSE(solvency::verify(pp, statement, proof));
+}
+
+TEST_F(SolvencyProofTest, RejectsWrongWitness) {
+    witness.post_balance += enc.ring_ctx->get_one();
+    const solvency::Proof proof = solvency::prove(pp, statement, witness);
+    EXPECT_FALSE(solvency::verify(pp, statement, proof));
+}
+
+TEST_F(SolvencyProofTest, FreshMasksAndResponseTampering) {
+    solvency::Proof proof = solvency::prove(pp, statement, witness);
+    const solvency::Proof other = solvency::prove(pp, statement, witness);
+    EXPECT_NE(proof, other);
+    proof.debit.z_s += enc.ring_ctx->get_one();
+    EXPECT_FALSE(solvency::verify(pp, statement, proof));
+}
+
+TEST_F(SolvencyProofTest, SerializationRoundTripAndTruncation) {
+    const solvency::Proof proof = solvency::prove(pp, statement, witness);
+    std::ostringstream output;
+    output << proof;
+    solvency::Proof decoded = solvency::initialize_proof(pp);
+    std::istringstream input(output.str());
+    input >> decoded;
+    ASSERT_TRUE(input);
+    EXPECT_EQ(proof, decoded);
+    EXPECT_TRUE(solvency::verify(pp, statement, decoded));
+    for (const std::size_t length : {std::size_t{0}, output.str().size() / 2,
+        output.str().size() - 1}) {
+        std::istringstream truncated(output.str().substr(0, length));
+        decoded = solvency::initialize_proof(pp);
+        truncated >> decoded;
+        EXPECT_TRUE(truncated.fail());
+    }
+}
+
+TEST_F(SolvencyProofTest, RejectsMalformedDimensions) {
+    const solvency::Proof proof = solvency::prove(pp, statement, witness);
+    statement.transfers.pop_back();
+    EXPECT_FALSE(solvency::verify(pp, statement, proof));
+}
+
+TEST_F(SolvencyProofTest, ChecksConfiguredDebitWidth) {
+    // Fix the updated balance and vary the payment across the endpoints of [1, 255].
+    for (const std::uint64_t amount : {uint64_t{0}, uint64_t{1}, uint64_t{255},
+        uint64_t{256}}) {
+        witness.transfer_value = -ZnElement(enc.ring_ctx, BigInt(amount));
+        statement.transfers[0] = encryption::encrypt(enc, {keys[0]}, witness.transfer_value,
+            witness.transfer_randomness);
+        statement.balances[0] = encryption::encrypt(enc, {keys[0]},
+            witness.post_balance - witness.transfer_value);
+        EXPECT_EQ(solvency::verify(pp, statement, solvency::prove(pp, statement, witness)),
+            amount > 0 && amount < 256ULL);
+    }
+}
+
+TEST_F(SolvencyProofTest, RequiresAuthorizationForTheDebitedPosition) {
+    witness.secret_key = secrets[1];
+    EXPECT_FALSE(solvency::verify(pp, statement, solvency::prove(pp, statement, witness)));
+    witness.secret_key = secrets[0];
+    witness.transfer_randomness = randomness[1];
+    EXPECT_FALSE(solvency::verify(pp, statement, solvency::prove(pp, statement, witness)));
+}
+
+TEST_F(SolvencyProofTest, RejectsTwoValidProofsAtDifferentPositions) {
+    // Two negative transfers allow the two range proofs to use different witnesses unless they share the sender's index.
+    statement.transfers[1] = encryption::encrypt(enc, {keys[1]}, values[0], randomness[1]);
+    const auto first = solvency::prove(pp, statement, witness);
+    witness.index = 1;
+    witness.secret_key = secrets[1];
+    witness.transfer_randomness = randomness[1];
+    const auto second = solvency::prove(pp, statement, witness);
+    ASSERT_TRUE(solvency::verify(pp, statement, first));
+    ASSERT_TRUE(solvency::verify(pp, statement, second));
+    auto mixed = first;
+    mixed.debit = second.debit;
+    EXPECT_FALSE(solvency::verify(pp, statement, mixed));
+    mixed.selector = second.selector;
+    EXPECT_FALSE(solvency::verify(pp, statement, mixed));
+}
+
+TEST_F(SolvencyProofTest, AcceptsZeroPostBalanceAndRejectsUnderflow) {
+    // Spending the entire balance gives the identity h*0.
+    statement.balances[0] = encryption::encrypt(enc, {keys[0]}, -witness.transfer_value);
+    witness.post_balance = enc.ring_ctx->get_zero();
+    EXPECT_TRUE(solvency::verify(pp, statement, solvency::prove(pp, statement, witness)));
+    witness.post_balance = -enc.ring_ctx->get_one();
+    statement.balances[0] = encryption::encrypt(
+        enc, {keys[0]}, witness.post_balance - witness.transfer_value);
+    EXPECT_FALSE(solvency::verify(pp, statement, solvency::prove(pp, statement, witness)));
+}
+
+} // namespace
