@@ -216,7 +216,8 @@ Proof initialize_proof(const PublicParameters& pp) {
             debit::initialize_proof(pp.debit)};
 }
 
-// Write S once. Both subproofs take it as part of their public statement.
+// Write S once. 
+// Both subproofs take it as part of their public statement.
 std::ostream& operator<<(std::ostream& os, const Proof& proof) {
     return os << proof.selector.s << proof.sender << proof.debit;
 }
@@ -319,8 +320,8 @@ bool valid_dimensions(std::size_t n, std::size_t t, std::size_t bits) {
            t > 0 && t < n && t <= limit / (4 * bits) && t < (std::uint64_t{1} << bits);
 }
 
-// The same n, t, amount width and Pedersen bases occur in several public
-// parameters. Check them before computing n - t - 1 or accessing L_positive.
+// The same n, t, amount width and Pedersen bases occur in several public parameters.
+// Check them before computing n - t - 1 or accessing L_positive.
 bool valid_parameters(const auto& pp) {
     const auto& enc = pp.encryption;
     const auto n = pp.participant_count;
@@ -732,7 +733,8 @@ bool read_account(const auto& pp, std::string_view bytes, Account& account) {
         return false;
     }
 
-    // The account includes v. Compare h*v directly with the decrypted point.
+    // The account includes v. 
+    // Compare h*v directly with the decrypted point.
     const auto& enc = pp.encryption;
     if (encryption::decrypt_raw(enc, decoded.secret_key, decoded.balance) !=
         enc.h * ZnElement(enc.ring_ctx, decoded.amount)) {
@@ -966,7 +968,8 @@ bool check_credit(const auto& pp,
         return false;
     }
 
-    // Use the balance bound to the legality proof. The local account may be out of date.
+    // Use the balance bound to the legality proof. 
+    // The local account may be out of date.
     for (std::size_t j = 0; j < positions.size(); ++j) {
         const auto& entry = ledger[positions[j]];
         if (entry.public_key != receiver.public_key.y) {

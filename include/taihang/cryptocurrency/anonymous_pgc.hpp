@@ -42,7 +42,7 @@ namespace taihang::cryptocurrency::anonymous_pgc {
  *   (B1 + C1) * u + h * b = B2 + C2.
  *
  * The homogeneous 1-out-of-n range proof establishes that -C2 commits to a positive amount.
- * As in Figure 8, the two proofs share a commitment to the same indication bit vector,
+ * The two proofs share a commitment to the same indication bit vector,
  * so both statements refer to the same sender.
  */
 namespace solvency {
@@ -56,7 +56,7 @@ struct PublicParameters {
 /** @brief Anonymity set, balance ciphertexts, and transfer ciphertexts in the same order. */
 struct Statement {
     std::vector<ECPoint> public_keys;
-    /// B_j is the balance before applying C_j at public_keys[j].
+    // B_j is the balance before applying C_j at public_keys[j].
     std::vector<pke::twisted_elgamal::Ciphertext> balances;
     std::vector<pke::twisted_elgamal::Ciphertext> transfers;
 };
@@ -65,18 +65,18 @@ struct Statement {
 struct Witness {
     ZnElement secret_key;
     std::size_t index = 0;
-    /// Plaintext of B_index + C_index, including the sender's debit.
+    // Plaintext of B_index + C_index, including the sender's debit.
     ZnElement post_balance;
-    ZnElement transfer_value; ///< Signed transfer amount of the sender.
+    ZnElement transfer_value; // Signed transfer amount of the sender.
     ZnElement transfer_randomness;
 };
 
 /** @brief The two 1-out-of-n range proofs and their common commitment S. */
 struct Proof {
     zkp::nizk::fixed_weight_binary_vector::Selector selector;
-    /// Proves knowledge of the inverse secret key and bounds the updated balance.
+    // Proves knowledge of the inverse secret key and bounds the updated balance.
     zkp::koon::heterogeneous_1oon_range::Proof sender;
-    /// Proves that the negated transfer at the same position is strictly positive.
+    // Proves that the negated transfer at the same position is strictly positive.
     zkp::koon::homogeneous_1oon_range::Proof debit;
 
     bool operator==(const Proof& other) const = default;
@@ -154,12 +154,12 @@ struct PublicParameters {
     pke::twisted_elgamal::PublicParameters encryption;
     std::size_t participant_count = 0;
     std::size_t receiver_count = 0;
-    BigInt maximum_coins; ///< Exclusive upper bound on an amount, equal to 2^message_bits.
+    BigInt maximum_coins; // Exclusive upper bound on an amount, equal to 2^message_bits.
     zkp::nizk::twisted_elgamal_batch_well_formedness::PublicParameters well_formedness;
     zkp::nizk::dlog_knowledge::PublicParameters zero_sum;
-    /// Parameters for the proof of decoy integrity.
+    // Parameters for the proof of decoy integrity.
     zkp::koon::any_out_of_many::PublicParameters zero;
-    /// For a single receiver, the other three proofs imply receiver validity.
+    // For a single receiver, the other three proofs imply receiver validity.
     std::optional<zkp::koon::homogeneous_range::PublicParameters> positive;
     solvency::PublicParameters solvent;
 };
@@ -169,11 +169,11 @@ struct BPPlusPlusParameters {
     pke::twisted_elgamal::PublicParameters encryption;
     std::size_t participant_count = 0;
     std::size_t receiver_count = 0;
-    BigInt maximum_coins; ///< Exclusive upper bound on an amount, equal to 2^message_bits.
+    BigInt maximum_coins; // Exclusive upper bound on an amount, equal to 2^message_bits.
     zkp::nizk::twisted_elgamal_batch_well_formedness::PublicParameters well_formedness;
     zkp::nizk::dlog_knowledge::PublicParameters zero_sum;
     zkp::koon::any_out_of_many::PublicParameters zero;
-    /// The other three proofs imply receiver validity when t = 1.
+    // The other three proofs imply receiver validity when t = 1.
     std::optional<zkp::koon::homogeneous_range::BPPlusPlusParameters> positive;
     solvency::BPPlusPlusParameters solvent;
 };
@@ -301,11 +301,11 @@ struct BPPlusPlusTransaction {
 struct GenerationMetrics {
     double transaction_generation_ms = 0;
     double proof_generation_ms = 0;
-    /// Time to serialize the transaction, including its proof.
+    // Time to serialize the transaction, including its proof.
     double serialization_ms = 0;
-    /// Size of the complete transaction, including the legality proof.
+    // Size of the complete transaction, including the legality proof.
     std::size_t transaction_bytes = 0;
-    /// Size of the legality proof alone, without keys, ciphertexts or counts n and t.
+    // Size of the legality proof alone, without keys, ciphertexts or counts n and t.
     std::size_t proof_bytes = 0;
 };
 
