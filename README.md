@@ -14,17 +14,11 @@ Taihang Core and Taihang Primitives. The current modules are **PGC** and
 PGC implements confidential one-recipient and multi-recipient transfers,
 account operations, supervision, and open/rate/limit policy proofs. It composes
 twisted ElGamal encryption and zero-knowledge proofs from Taihang Primitives.
-
-Anonymous PGC implements privacy-preserving single-receiver and
-multi-receiver transfers. The transaction discloses the anonymity set and
-the number of receivers. The legality proof establishes balance, decoy
-integrity, receiver validity, and sender solvency without revealing the
-sender, the receivers, or the transfer amounts.
-
-`setup()` uses Bulletproofs for version 1 transactions. On P-256,
-`setup_bp_plus_plus()` uses Bulletproofs++ for receiver validity and sender
-solvency in version 2. Both versions support 8-, 16-, and 32-bit amounts
-and share the same account and ledger formats.
+Replay protection, transaction ordering, and ledger consensus are outside this
+module. This repository is a protocol library, not a complete blockchain node.
+Anonymous PGC supports single-receiver and multi-receiver transfers. It
+discloses the anonymity set and the number of receivers while hiding the
+sender, the receivers, and the transfer amounts.
 
 ## Layout
 
@@ -41,14 +35,18 @@ taihang-cryptocurrencies/
 └── docs/extraction.md
 ```
 
+Anonymous PGC exposes `include/taihang/cryptocurrency/anonymous_pgc.hpp`,
+with sibling `anonymous_pgc/` directories under source, tests, and benchmarks.
+Common construction-specific helpers can be extracted when actual sharing
+emerges. General encryption and proof primitives remain in Taihang Primitives.
+
 ## Dependencies and build
 
 Requirements: CMake 3.21+, a C++20 compiler, OpenSSL, OpenMP, and xxHash.
 GoogleTest is required when tests are enabled. Use the companion
-`taihang-primitives` checkout that exports `taihang::primitives` and includes
-the k-out-of-n range proofs for both Bulletproofs and Bulletproofs++ and
-the proof of well-formedness for twisted-ElGamal ciphertexts.
-
+`taihang-primitives` checkout that exports `taihang::primitives`.
+Anonymous PGC requires the k-out-of-n range proofs and the twisted ElGamal
+ciphertext well-formedness proof.
 The default local layout is:
 
 ```text
@@ -84,16 +82,11 @@ cmake --build build-release --parallel
 ./build-release/bench_anonymous_pgc --both --bits 16 1 0 8 3 1 32
 ```
 
-Both benchmarks accept iteration and warm-up counts. The PGC benchmark
-measures account creation and transaction proving and verification.
-
-The Anonymous PGC benchmark also accepts the anonymity set size, number of
-receivers, thread count, and ledger size. It measures transaction generation
-and verification both for a given anonymity set and for an anonymity set
-sampled from the ledger. The time to apply a transaction includes verification.
-The default is Bulletproofs with 32-bit amounts. Use `--bp-plus-plus` for
-Bulletproofs++ or `--both` to compare the two versions on the same ledger.
-The optional `--bits 8|16|32` precedes the positional arguments.
+The PGC benchmark accepts iteration and warm-up counts, and measures account
+creation plus transaction proving and verification. It does not measure a ledger.
+The Anonymous PGC benchmark also accepts the anonymity set size, receiver
+count, thread count, and ledger size. It measures transaction generation,
+verification, and application.
 
 ## Use from CMake and C++
 
@@ -107,33 +100,9 @@ target_link_libraries(my_target PRIVATE taihang::pgc)
 ```cpp
 #include <taihang/cryptocurrency/pgc.hpp>
 #include <taihang/cryptocurrency/anonymous_pgc.hpp>
-
 namespace pgc = taihang::cryptocurrency::pgc;
 namespace apgc = taihang::cryptocurrency::anonymous_pgc;
 ```
-
-For Anonymous PGC, pass the parameters of the corresponding version to
-`decode_transaction()`. For stream extraction, initialize the destination
-with `initialize_transaction(pp)` before reading. The five-byte header is
-`APGC\x01` or `APGC\x02`. The anonymity set size and receiver count
-are eight-byte big-endian integers. Vector lengths in the proof are eight-byte
-little-endian integers. Use the same `taihang::config::use_point_compression`
-setting for generation, serialization, deserialization, and verification.
-
-`verify_transaction()` checks the legality proof against the current ledger.
-`apply_transaction()` verifies the transaction and updates the encrypted
-balances. The solvency proof bounds the sender's updated balance. The
-application must keep each receiver's balance below `2^message_bits`.
-For example, an 8-bit account holding 250 coins can receive 5 more coins.
-A credit of 6 passes public verification but leaves a balance of 256 that
-`refresh_account()` cannot recover.
-
-Before accepting a payment, the receiver can call
-`can_receive(pp, account, transaction, ledger, solver, context)` locally.
-It verifies the transaction and checks that the balance increases and
-remains in range. Use the same ledger entries and context when applying
-the transaction. The ledger needs only public inputs. Keep the account
-and the result of the wallet check private.
 
 Consumers migrating from `taihang-applications` should update the source-tree
 path and replace `taihang_applications` with `taihang::pgc` (or the umbrella target).
